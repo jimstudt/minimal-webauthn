@@ -7,7 +7,9 @@ Register passkeys and verify sign-ins on a Swift server.
 A passkey lets a user sign in with a device or password manager. Your server
 stores the public key. The private key stays with the authenticator.
 
-Start with <doc:TrailLog> to follow a user from account settings through
+For an existing application, start with <doc:Integration>.
+
+See <doc:TrailLog> to follow a user from account settings through
 their next sign-in. The example pairs Hummingbird routes with browser code.
 
 Create one ``WebAuthn`` actor for each configured origin and share it across
@@ -54,6 +56,7 @@ procedures for protocol details.
 
 ### Getting started
 
+- <doc:Integration>
 - <doc:TrailLog>
 - ``WebAuthn``
 

@@ -1,6 +1,7 @@
 # MinimalWebAuthn
 
 [![DocC](https://img.shields.io/badge/DocC-Documentation-0A84FF)](https://jimstudt.github.io/minimal-webauthn/documentation/minimalwebauthn/)
+[Integration guide](https://jimstudt.github.io/minimal-webauthn/documentation/minimalwebauthn/integration/) ·
 [Hummingbird walkthrough](https://jimstudt.github.io/minimal-webauthn/documentation/minimalwebauthn/traillog/)
 
 MinimalWebAuthn registers passkeys and verifies sign-ins on a Swift server.
@@ -68,7 +69,7 @@ that the account and credential are still active and unchanged.
 ## Tests and documentation
 
 Run `swift test` to exercise registration and sign-in with ES256, Ed25519
-and RS256 keys. To build the API reference and walkthrough locally, run
+and RS256 keys. To build the API reference and guides locally, run
 `swift package generate-documentation --target MinimalWebAuthn`.
 
 ## License
