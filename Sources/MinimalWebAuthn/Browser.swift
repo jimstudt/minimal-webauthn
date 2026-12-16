@@ -75,7 +75,8 @@ public struct AuthenticationResponse: Sendable {
               let id = Data(base64URLEncoded: input.rawId), (1...1023).contains(id.count),
               let client = Data(base64URLEncoded: input.response.clientDataJSON),
               let data = Data(base64URLEncoded: input.response.authenticatorData),
-              let signature = Data(base64URLEncoded: input.response.signature), signature.count <= 72
+              let signature = Data(base64URLEncoded: input.response.signature),
+              (8...72).contains(signature.count) || CredentialPublicKey.rsaByteCounts.contains(signature.count)
         else { throw WebAuthnError.invalidRequest }
         self.credentialID = id
         self.clientDataJSON = client

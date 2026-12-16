@@ -12,7 +12,13 @@ public struct Credential: Codable, Equatable, Sendable {
     public let rpID: String
     public let id: Data
     public let userHandle: Data
-    public let publicKeyX963: Data
+    public let publicKey: CredentialPublicKey
+
+    /// X9.63 is specific to P-256.
+    public var publicKeyX963: Data? {
+        publicKey.algorithm == .es256 ? publicKey.representation : nil
+    }
+
     public let backupEligible: Bool
     public private(set) var backedUp: Bool
     public private(set) var signCount: UInt32
@@ -24,6 +30,26 @@ public struct Credential: Codable, Equatable, Sendable {
         }
         signCount = auth.counter
         backedUp = auth.backedUp
+    }
+}
+
+extension Credential {
+    private enum LegacyKey: CodingKey { case publicKeyX963 }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        rpID = try fields.decode(String.self, forKey: .rpID)
+        id = try fields.decode(Data.self, forKey: .id)
+        userHandle = try fields.decode(Data.self, forKey: .userHandle)
+        backupEligible = try fields.decode(Bool.self, forKey: .backupEligible)
+        backedUp = try fields.decode(Bool.self, forKey: .backedUp)
+        signCount = try fields.decode(UInt32.self, forKey: .signCount)
+        if fields.contains(.publicKey) {
+            publicKey = try fields.decode(CredentialPublicKey.self, forKey: .publicKey)
+        } else {
+            let legacy = try decoder.container(keyedBy: LegacyKey.self)
+            publicKey = try CredentialPublicKey(es256: legacy.decode(Data.self, forKey: .publicKeyX963))
+        }
     }
 }
 
@@ -116,7 +142,9 @@ public actor WebAuthn {
         return RegistrationOptions(
             challenge: challenge, rp: rp,
             user: .init(id: userHandle.base64URLEncodedString(), name: username, displayName: displayName),
-            pubKeyCredParams: [.init(type: "public-key", alg: -7)],
+            pubKeyCredParams: CredentialPublicKey.Algorithm.allCases.map {
+                .init(type: "public-key", alg: $0.rawValue)
+            },
             timeout: Self.timeoutMS, attestation: "none",
             authenticatorSelection: .init(residentKey: "required", userVerification: "required"),
             excludeCredentials: excluded)
@@ -136,7 +164,7 @@ public actor WebAuthn {
         guard !excluded.contains(id) else { throw WebAuthnError.wrongCredential }
         let auth = try AuthenticatorData.registration(object.span, id: id, rpHash: rpHash)
         guard let key = auth.publicKey else { throw WebAuthnError.invalidPublicKey }
-        return Credential(rpID: rpID, id: id, userHandle: handle, publicKeyX963: key,
+        return Credential(rpID: rpID, id: id, userHandle: handle, publicKey: key,
                           backupEligible: auth.backupEligible, backedUp: auth.backedUp, signCount: auth.counter)
     }
 
@@ -174,8 +202,7 @@ public actor WebAuthn {
               response.userHandle == nil ? handle != nil : response.userHandle == credential.userHandle.base64URLEncodedString()
         else { throw WebAuthnError.wrongCredential }
         let auth = try AuthenticatorData(response.authenticatorData.span, rpHash: rpHash)
-        try AuthenticatorData.verifyES256(publicKey: credential.publicKeyX963, authenticatorData: response.authenticatorData,
-                                         clientDataJSON: response.clientDataJSON, signature: response.signature)
+        try credential.publicKey.verify(response)
         var updated = credential
         try updated.update(auth)
         return updated

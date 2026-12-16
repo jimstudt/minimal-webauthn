@@ -15,8 +15,8 @@ use `.package(path: "../minimal-webauthn")` and add
 - One canonical HTTPS origin per instance. The RP ID is the exact hostname.
   Use the public URL without a path, trailing slash or default port. For local
   development only, `http://localhost:4375` also works.
-- Discoverable ES256 (P-256) credentials, DER assertion signatures and
-  `none` attestation. Registration does not establish device provenance.
+- Discoverable credentials and `none` attestation. Registration does not
+  establish device provenance.
 - Both registration and sign-in require user presence and verification.
   Cross-origin and top-origin assertions are rejected.
 - Sign-in can use the browser's account chooser or an account-specific list.
@@ -31,6 +31,28 @@ See the W3C [registration](https://www.w3.org/TR/webauthn-3/#sctn-registering-a-
 and [authentication](https://www.w3.org/TR/webauthn-3/#sctn-verifying-assertion)
 procedures. The tests simulate a browser and authenticator using generated
 keys. Test with your intended browsers and devices before deployment.
+
+## Credential algorithms
+
+Registration requests advertise these algorithms in preference order.
+
+| Algorithm | COSE ID | Stored public key | Assertion signature |
+| --- | ---: | --- | --- |
+| ES256 | -7 | Uncompressed P-256 X9.63 | DER ECDSA with SHA-256 |
+| Ed25519 (EdDSA) | -8 | 32 raw bytes | 64-byte Ed25519 |
+| RS256 | -257 | RSA DER | PKCS#1 v1.5 with SHA-256 |
+
+The verifier uses only the enrolled key's algorithm. Ed25519 verifies the
+complete WebAuthn signed message. RSA accepts 2048–8192-bit moduli and
+odd public exponents of at least 3 that fit in 32 bits, encoded as unsigned big-endian
+byte strings without leading zeroes. RSA verification uses Swift Crypto's
+`_CryptoExtras` product.
+
+Store the entire `Credential`. The `publicKey` field now contains both
+`algorithm` (numeric COSE ID) and `representation`. Older ES256 records with
+only `publicKeyX963` still decode. New writes use the new format. Callers
+reading `publicKeyX963` directly should handle its new optional type. It
+returns `nil` for the other algorithms.
 
 ## Server integration
 

@@ -1,4 +1,5 @@
 import Crypto
+import _CryptoExtras
 import Foundation
 import Testing
 @testable import MinimalWebAuthn
@@ -27,36 +28,60 @@ private func header(_ rp: String, flags: UInt8, counter: UInt32) -> Data {
     return bytes
 }
 
+private func cborBytes(_ data: Data) -> Data {
+    let n = data.count
+    if n < 24 { return Data([0x40 + UInt8(n)]) + data }
+    if n < 256 { return Data([0x58, UInt8(n)]) + data }
+    return Data([0x59, UInt8(n >> 8), UInt8(truncatingIfNeeded: n)]) + data
+}
+
+private func edKey(_ raw: Data, curve: UInt8 = 6, type: UInt8 = 1) -> Data {
+    Data([0xa4, 1, type, 3, 0x27, 0x20, curve, 0x21]) + cborBytes(raw)
+}
+
+private func rsaKey(_ n: Data, exponent: Data = Data([1, 0, 1])) -> Data {
+    var key = Data([0xa4, 1, 3, 3, 0x39, 1, 0, 0x20])
+    key += cborBytes(n)
+    key.append(0x21)
+    key += cborBytes(exponent)
+    return key
+}
+
 private struct Device {
     let key = P256.Signing.PrivateKey()
 
     func registration(_ challenge: String, rp: String = host, flags: UInt8 = 0x4d,
                       alg: UInt8 = 0x26, rawID: Data = id, badPoint: Bool = false,
-                      fmt: String = "none", extra: [UInt8] = []) throws -> Data {
+                      fmt: String = "none", extra: [UInt8] = [], cose: Data? = nil) throws -> Data {
         let client = try json(["type":"webauthn.create", "challenge":challenge, "origin":origin])
         var data = header(rp, flags: flags, counter: 0)
         data += Data(repeating: 0, count: 16)
         data += Data([0, UInt8(id.count)]) + id
-        let point = badPoint ? Data(repeating: 0, count: 64) : key.publicKey.rawRepresentation
-        data += Data([0xa5, 1, 2, 3, alg, 0x20, 1, 0x21, 0x58, 32])
-        data += point.prefix(32)
-        data += Data([0x22, 0x58, 32])
-        data += point.suffix(32)
+        if let cose {
+            data += cose
+        } else {
+            let point = badPoint ? Data(repeating: 0, count: 64) : key.publicKey.rawRepresentation
+            data += Data([0xa5, 1, 2, 3, alg, 0x20, 1, 0x21, 0x58, 32])
+            data += point.prefix(32)
+            data += Data([0x22, 0x58, 32])
+            data += point.suffix(32)
+        }
         data += Data(extra)
         var object = Data([0xa3, 0x63]) + Data("fmt".utf8) + Data([0x64]) + Data(fmt.utf8)
         object += Data([0x67]) + Data("attStmt".utf8) + Data([0xa0, 0x68]) + Data("authData".utf8)
-        object += Data([0x58, UInt8(data.count)]) + data
+        object += cborBytes(data)
         return try json(["type":"public-key", "id":rawID.urlString, "rawId":rawID.urlString,
                          "response":["clientDataJSON":client.urlString, "attestationObject":object.urlString]])
     }
 
     func assertion(_ challenge: String, rp: String = host, flags: UInt8 = 0x1d,
                    counter: UInt32 = 1, user: Data? = handle, site: String = origin,
-                   crossOrigin: Bool = false, type: String = "webauthn.get", extra: [UInt8] = []) throws -> Data {
+                   crossOrigin: Bool = false, type: String = "webauthn.get", extra: [UInt8] = [],
+                   sign: ((Data) throws -> Data)? = nil) throws -> Data {
         let client = try json(["type":type, "challenge":challenge, "origin":site, "crossOrigin":crossOrigin])
         let data = header(rp, flags: flags, counter: counter) + Data(extra)
         let signed = data + Data(SHA256.hash(data: client))
-        let signature = try key.signature(for: signed).derRepresentation
+        let signature = try sign?(signed) ?? key.signature(for: signed).derRepresentation
         var response = ["authenticatorData":data.urlString, "clientDataJSON":client.urlString, "signature":signature.urlString]
         response["userHandle"] = user?.urlString
         return try json(["type":"public-key", "id":id.urlString, "rawId":id.urlString, "response":response])
@@ -69,9 +94,9 @@ private extension WebAuthn {
                               displayName: "Alice", excluding: excluding)
     }
 
-    func enroll(_ device: Device) throws -> Credential {
+    func enroll(_ device: Device, cose: Data? = nil) throws -> Credential {
         let options = try start()
-        return try finishRegistration(session: session, response: device.registration(options.challenge))
+        return try finishRegistration(session: session, response: device.registration(options.challenge, cose: cose))
     }
 }
 
@@ -82,7 +107,7 @@ private extension WebAuthn {
     let encoded = try JSONEncoder().encode(options)
     let fields = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
     let algorithms = try #require(fields["pubKeyCredParams"] as? [[String: Any]])
-    #expect(algorithms.compactMap { $0["alg"] as? Int } == [-7])
+    #expect(algorithms.compactMap { $0["alg"] as? Int } == [-7, -8, -257])
     #expect((fields["rp"] as? [String: String])?["id"] == host)
     #expect((fields["user"] as? [String: String])?["id"] == handle.urlString)
     #expect((fields["authenticatorSelection"] as? [String: String]) ==
@@ -329,4 +354,110 @@ private final class TestClock: @unchecked Sendable {
     #expect(throws: MinimalCBORError.truncated) {
         try AuthenticatorData(bytes.span, rpHash: hash, registering: id)
     }
+}
+
+@Test func ed25519RegistrationAndLogin() async throws {
+    let web = try WebAuthn(origin: origin, name: "Mail")
+    let device = Device()
+    let key = Curve25519.Signing.PrivateKey()
+    let enrolled = try await web.enroll(device, cose: edKey(key.publicKey.rawRepresentation))
+    let restored = try JSONDecoder().decode(Credential.self, from: JSONEncoder().encode(enrolled))
+    #expect(restored == enrolled)
+    #expect(restored.publicKey.algorithm == .ed25519)
+    #expect(restored.publicKey.representation == key.publicKey.rawRepresentation)
+    #expect(restored.publicKeyX963 == nil)
+    let challenge = try await web.beginAuthentication(session: session).challenge
+    let body = try device.assertion(challenge) { try key.signature(for: $0) }
+    let response = try AuthenticationResponse(json: body)
+    let updated = try await web.finishAuthentication(session: session, response: response, credential: restored)
+    #expect(updated.signCount == 1 && updated.backedUp)
+
+    let wrong = Curve25519.Signing.PrivateKey()
+    let invalid: [(Data) throws -> Data] = [
+        { try wrong.signature(for: $0) },
+        { try key.signature(for: Data(SHA256.hash(data: $0))) },
+        { try key.signature(for: $0).dropLast() },
+        { try device.key.signature(for: $0).derRepresentation }
+    ]
+    for sign in invalid {
+        let login = try await web.beginAuthentication(session: session)
+        let assertion = try device.assertion(login.challenge, sign: sign)
+        await #expect(throws: WebAuthnError.invalidSignature) {
+            try await web.finishAuthentication(session: session, response: assertion, credential: restored)
+        }
+    }
+}
+
+@Test func rsaRegistrationAndLogin() async throws {
+    let web = try WebAuthn(origin: origin, name: "Mail")
+    let device = Device()
+    let key = try _RSA.Signing.PrivateKey(keySize: .bits2048)
+    let parts = try key.publicKey.getKeyPrimitives()
+    let cose = rsaKey(parts.modulus, exponent: parts.publicExponent)
+    let enrolled = try await web.enroll(device, cose: cose)
+    let restored = try JSONDecoder().decode(Credential.self, from: JSONEncoder().encode(enrolled))
+    #expect(restored == enrolled)
+    #expect(restored.publicKey.algorithm == .rs256)
+    #expect(restored.publicKey.representation == key.publicKey.derRepresentation)
+    #expect(restored.publicKeyX963 == nil)
+    let login = try await web.beginAuthentication(session: session, userHandle: handle, allowing: [id])
+    let body = try device.assertion(login.challenge, user: nil) {
+        try key.signature(for: $0, padding: .insecurePKCS1v1_5).rawRepresentation
+    }
+    let response = try AuthenticationResponse(json: body)
+    let updated = try await web.finishAuthentication(session: session, response: response, credential: restored)
+    #expect(updated.signCount == 1 && updated.backedUp)
+
+    let invalid: [(Data) throws -> Data] = [
+        { try key.signature(for: $0, padding: .PSS).rawRepresentation },
+        { try key.signature(for: $0 + Data([1]), padding: .insecurePKCS1v1_5).rawRepresentation },
+        { _ in Data(count: 384) },
+        { try device.key.signature(for: $0).derRepresentation }
+    ]
+    for sign in invalid {
+        let next = try await web.beginAuthentication(session: session)
+        let assertion = try device.assertion(next.challenge, sign: sign)
+        await #expect(throws: WebAuthnError.invalidSignature) {
+            try await web.finishAuthentication(session: session, response: assertion, credential: restored)
+        }
+    }
+}
+
+@Test func rejectMalformedCOSEKeys() async throws {
+    let web = try WebAuthn(origin: origin, name: "Mail")
+    let device = Device()
+    let raw = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+    let n = Data(repeating: 0xff, count: 256)
+    let malformed = [
+        edKey(raw, curve: 4), edKey(raw, type: 2), edKey(raw.dropLast()), edKey(raw + Data([0])),
+        rsaKey(n.dropLast()), rsaKey(Data(repeating: 0x7f, count: 256)),
+        rsaKey(Data(repeating: 0xfe, count: 256)), rsaKey(Data(repeating: 0xff, count: 1025)),
+        rsaKey(n, exponent: Data()), rsaKey(n, exponent: Data([0, 3])),
+        rsaKey(n, exponent: Data([1])), rsaKey(n, exponent: Data([4]))
+    ]
+    for cose in malformed {
+        await #expect(throws: WebAuthnError.invalidPublicKey) {
+            try await web.enroll(device, cose: cose)
+        }
+    }
+}
+
+@Test func legacyES256Record() async throws {
+    let web = try WebAuthn(origin: origin, name: "Mail")
+    let device = Device()
+    var legacy: [String: Any] = [
+        "rpID":host, "id":id.base64EncodedString(), "userHandle":handle.base64EncodedString(),
+        "publicKeyX963":device.key.publicKey.x963Representation.base64EncodedString(),
+        "backupEligible":true, "backedUp":false, "signCount":0
+    ]
+    let record = try JSONDecoder().decode(Credential.self, from: json(legacy))
+    #expect(record.publicKey.algorithm == .es256)
+    let login = try await web.beginAuthentication(session: session)
+    let assertion = try device.assertion(login.challenge)
+    let updated = try await web.finishAuthentication(session: session, response: assertion, credential: record)
+    #expect(updated.signCount == 1)
+    // An unsupported explicit algorithm must never trigger the legacy fallback.
+    legacy["publicKey"] = ["algorithm": -999, "representation": "AA=="] as [String: Any]
+    let encoded = try json(legacy)
+    #expect(throws: DecodingError.self) { try JSONDecoder().decode(Credential.self, from: encoded) }
 }

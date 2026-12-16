@@ -1,13 +1,11 @@
 // Adapted from Jim Studt's Femtoblogger webauthn.swift.
-import Crypto
 import Foundation
 
-/// The supported profile uses no attestation and ES256 with uncompressed P-256 keys.
 struct AuthenticatorData {
     let counter: UInt32
     let backupEligible: Bool
     let backedUp: Bool
-    let publicKey: Data?
+    let publicKey: CredentialPublicKey?
 
     static func registration(_ object: Span<UInt8>, id: Data, rpHash: Data) throws -> Self {
         guard case .map(let map) = try MinimalCBOR.decode(object),
@@ -43,7 +41,7 @@ struct AuthenticatorData {
         // COSE and extensions share a cursor and a single decoding budget.
         let payload = data.extracting(offset..<data.count)
         var decoder = MinimalCBORDecoder()
-        publicKey = try id == nil ? nil : Self.parseCOSEPublicKey(decoder.decodeValue(payload), in: payload)
+        publicKey = try id == nil ? nil : CredentialPublicKey(cose: decoder.decodeValue(payload), in: payload)
         if flags & 0x80 != 0 {
             guard case .map(let extensions) = try decoder.decodeValue(payload),
                   extensions.keys.allSatisfy({ if case .text = $0 { true } else { false } })
@@ -56,35 +54,5 @@ struct AuthenticatorData {
         guard lhs.count == rhs.count else { return false }
         for index in 0..<lhs.count where lhs[index] != rhs[index] { return false }
         return true
-    }
-
-    private static func parseCOSEPublicKey(_ value: MinimalCBORValue, in payload: Span<UInt8>) throws -> Data {
-        guard case .map(let key) = value, key.count == 5,
-              key[.unsigned(1)] == .unsigned(2), key[.unsigned(3)] == .int(-7),
-              key[.int(-1)] == .unsigned(1),
-              case .bytes(let x) = key[.int(-2)], x.count == 32,
-              case .bytes(let y) = key[.int(-3)], y.count == 32
-        else { throw WebAuthnError.invalidPublicKey }
-
-        var representation = Data(capacity: 65)
-        representation.append(4)
-        payload.extracting(x).withUnsafeBufferPointer { representation.append(contentsOf: $0) }
-        payload.extracting(y).withUnsafeBufferPointer { representation.append(contentsOf: $0) }
-        guard (try? P256.Signing.PublicKey(x963Representation: representation)) != nil else {
-            throw WebAuthnError.invalidPublicKey
-        }
-        return representation
-    }
-
-    static func verifyES256(publicKey: Data, authenticatorData: Data, clientDataJSON: Data, signature: Data) throws {
-        // ES256 signs SHA256(authenticatorData || SHA256(clientDataJSON)).
-        // Feed both parts into the hash without copying the authenticator buffer.
-        var hash = SHA256()
-        hash.update(data: authenticatorData)
-        hash.update(data: Data(SHA256.hash(data: clientDataJSON)))
-        guard let key = try? P256.Signing.PublicKey(x963Representation: publicKey),
-              let der = try? P256.Signing.ECDSASignature(derRepresentation: signature),
-              key.isValidSignature(der, for: hash.finalize())
-        else { throw WebAuthnError.invalidSignature }
     }
 }
