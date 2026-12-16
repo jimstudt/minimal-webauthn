@@ -1,6 +1,8 @@
 # MinimalWebAuthn
 
 A Swift 6.2 server library for registering passkeys and verifying sign-ins.
+On macOS the deployment target is 26. The binary parsers borrow input through
+`Span<UInt8>` and use ranges to locate CBOR byte strings within that input.
 The library builds on Jim Studt's Femtoblogger code in `passkey.swift` and
 `webauthn.swift` (checkout cadd0ac). Its only direct dependency is Swift Crypto.
 
@@ -100,13 +102,16 @@ const body = JSON.stringify(assertion.toJSON())
 ```
 
 ```swift
-let id = try WebAuthn.credentialID(in: body)
+let response = try AuthenticationResponse(json: body)
+let id = response.credentialID
 // Fetch the active credential from trusted storage using web.rpID and id.
 let updated = try await web.finishAuthentication(
-    session: anonymousSessionID, response: body, credential: stored)
+    session: anonymousSessionID, response: response, credential: stored)
 ```
 
-The lookup ID is untrusted. Never accept the stored record from the client.
+Parse the browser response once and reuse it across the database lookup.
+Parsing does not consume the challenge or validate the signature. The lookup
+ID is untrusted. Never accept the stored record from the client.
 Before granting access, atomically check that the account and credential are
 still active and unchanged, persist the updated record, and issue a fresh
 authenticated session. Discard the anonymous session. Fail on conflicting

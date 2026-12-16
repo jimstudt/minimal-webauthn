@@ -5,11 +5,11 @@
 //  Created by Jim Studt on 4/17/26.
 //
 
-import Foundation
 enum MinimalCBORValue: Hashable, Sendable {
     case unsigned(UInt64)
     case int(Int)
-    case bytes(Data)
+    // Relative to the exact span passed to the decoder, including nested values.
+    case bytes(Range<Int>)
     case text(String)
     case array([MinimalCBORValue])
     case map([MinimalCBORValue: MinimalCBORValue])
@@ -18,73 +18,70 @@ enum MinimalCBORValue: Hashable, Sendable {
 }
 
 enum MinimalCBOR {
-    static func decode(_ data: Data) throws -> MinimalCBORValue {
+    static func decode(_ data: Span<UInt8>) throws -> MinimalCBORValue {
         guard data.count <= 65536 else { throw MinimalCBORError.limit }
-        var decoder = MinimalCBORDecoder(bytes: [UInt8](data))
-        let value = try decoder.decodeValue()
-        guard decoder.isAtEnd else {
+        var decoder = MinimalCBORDecoder()
+        let value = try decoder.decodeValue(data)
+        guard decoder.cursor == data.count else {
             throw MinimalCBORError.trailingData
         }
         return value
     }
 }
 
+/// Keep the span borrowed only for each call. The cursor and budget are shared
+/// by nested items and by consecutive values in the same authenticator payload.
 struct MinimalCBORDecoder {
-    let bytes: [UInt8]
-    var offset = 0
+    private(set) var cursor = 0
+    private var budget = 512
 
-    var isAtEnd: Bool {
-        offset == bytes.count
-    }
-
-    private(set) var budget = 512
-
-    mutating func decodeValue(depth: Int = 0) throws -> MinimalCBORValue {
+    mutating func decodeValue(_ bytes: Span<UInt8>, depth: Int = 0) throws -> MinimalCBORValue {
         guard depth < 12, budget > 0 else { throw MinimalCBORError.limit }
         budget -= 1
-        let header = try readByte()
+        let header = try readByte(bytes)
         let majorType = header >> 5
         let additionalInfo = header & 0x1f
 
         switch majorType {
         case 0:
-            return .unsigned(try readArgument(additionalInfo))
+            return .unsigned(try readArgument(bytes, additionalInfo))
         case 1:
-            let value = try readArgument(additionalInfo)
+            let value = try readArgument(bytes, additionalInfo)
             guard value <= UInt64(Int.max) else {
                 throw MinimalCBORError.integerOverflow
             }
             return .int(-1 - Int(value))
         case 2:
-            let length = try readLength(additionalInfo)
-            return .bytes(try readData(count: length))
+            let length = try readLength(bytes, additionalInfo)
+            return .bytes(try readRange(bytes, count: length))
         case 3:
-            let length = try readLength(additionalInfo)
-            let data = try readData(count: length)
-            guard let text = String(data: data, encoding: .utf8) else {
+            let length = try readLength(bytes, additionalInfo)
+            let range = try readRange(bytes, count: length)
+            let text = bytes.extracting(range).withUnsafeBufferPointer { String(validating: $0, as: UTF8.self) }
+            guard let text else {
                 throw MinimalCBORError.invalidUTF8
             }
             return .text(text)
         case 4:
-            let count = try readLength(additionalInfo)
+            let count = try readLength(bytes, additionalInfo)
             var values: [MinimalCBORValue] = []
             guard count <= budget else { throw MinimalCBORError.limit }
             for _ in 0..<count {
-                values.append(try decodeValue(depth: depth + 1))
+                values.append(try decodeValue(bytes, depth: depth + 1))
             }
             return .array(values)
         case 5:
-            let count = try readLength(additionalInfo)
+            let count = try readLength(bytes, additionalInfo)
             var pairs: [MinimalCBORValue: MinimalCBORValue] = [:]
             guard count <= budget / 2 else { throw MinimalCBORError.limit }
             for _ in 0..<count {
-                let key = try decodeValue(depth: depth + 1)
+                let key = try decodeValue(bytes, depth: depth + 1)
                 switch key {
                 case .text, .int, .unsigned: break
                 default: throw MinimalCBORError.invalidKey
                 }
                 guard pairs[key] == nil else { throw MinimalCBORError.duplicateKey }
-                let value = try decodeValue(depth: depth + 1)
+                let value = try decodeValue(bytes, depth: depth + 1)
                 pairs[key] = value
             }
             return .map(pairs)
@@ -108,64 +105,64 @@ struct MinimalCBORDecoder {
         }
     }
 
-    private mutating func readLength(_ additionalInfo: UInt8) throws -> Int {
-        let value = try readArgument(additionalInfo)
+    private mutating func readLength(_ bytes: Span<UInt8>, _ additionalInfo: UInt8) throws -> Int {
+        let value = try readArgument(bytes, additionalInfo)
         guard value <= UInt64(Int.max) else {
             throw MinimalCBORError.integerOverflow
         }
         return Int(value)
     }
 
-    private mutating func readArgument(_ additionalInfo: UInt8) throws -> UInt64 {
+    private mutating func readArgument(_ bytes: Span<UInt8>, _ additionalInfo: UInt8) throws -> UInt64 {
         switch additionalInfo {
         case 0...23:
             return UInt64(additionalInfo)
         case 24:
-            return UInt64(try readByte())
+            return UInt64(try readByte(bytes))
         case 25:
-            return UInt64(try readBigEndianInteger(byteCount: 2))
+            return UInt64(try readBigEndianInteger(bytes, byteCount: 2))
         case 26:
-            return UInt64(try readBigEndianInteger(byteCount: 4))
+            return UInt64(try readBigEndianInteger(bytes, byteCount: 4))
         case 27:
-            return try readBigEndianInteger(byteCount: 8)
+            return try readBigEndianInteger(bytes, byteCount: 8)
         default:
             throw MinimalCBORError.unsupportedAdditionalInfo(additionalInfo)
         }
     }
 
-    private mutating func readBigEndianInteger(byteCount: Int) throws -> UInt64 {
-        guard byteCount <= bytes.count - offset else {
+    private mutating func readBigEndianInteger(_ bytes: Span<UInt8>, byteCount: Int) throws -> UInt64 {
+        guard byteCount <= bytes.count - cursor else {
             throw MinimalCBORError.truncated
         }
 
         var value: UInt64 = 0
         for _ in 0..<byteCount {
-            value = value << 8 | UInt64(bytes[offset])
-            offset += 1
+            value = value << 8 | UInt64(bytes[cursor])
+            cursor += 1
         }
         return value
     }
 
-    private mutating func readByte() throws -> UInt8 {
-        guard offset < bytes.count else {
+    private mutating func readByte(_ bytes: Span<UInt8>) throws -> UInt8 {
+        guard cursor < bytes.count else {
             throw MinimalCBORError.truncated
         }
 
-        defer { offset += 1 }
-        return bytes[offset]
+        defer { cursor += 1 }
+        return bytes[cursor]
     }
 
-    private mutating func readData(count: Int) throws -> Data {
-        guard count <= bytes.count - offset else {
+    private mutating func readRange(_ bytes: Span<UInt8>, count: Int) throws -> Range<Int> {
+        guard count <= bytes.count - cursor else {
             throw MinimalCBORError.truncated
         }
 
-        defer { offset += count }
-        return Data(bytes[offset..<(offset + count)])
+        defer { cursor += count }
+        return cursor..<(cursor + count)
     }
 }
 
-enum MinimalCBORError: Error {
+enum MinimalCBORError: Error, Equatable {
     case duplicateKey, invalidKey, limit
     case truncated
     case trailingData

@@ -102,8 +102,8 @@ private extension WebAuthn {
     let request = try JSONSerialization.jsonObject(with: JSONEncoder().encode(login)) as? [String: Any]
     #expect(request?["userVerification"] as? String == "required")
     #expect(request?["rpId"] as? String == host)
-    let response = try device.assertion(login.challenge, counter: 0x01020304)
-    #expect(try WebAuthn.credentialID(in: response) == id)
+    let response = try AuthenticationResponse(json: device.assertion(login.challenge, counter: 0x01020304))
+    #expect(response.credentialID == id)
     let updated = try await web.finishAuthentication(session: session, response: response, credential: restored)
     #expect(updated.backedUp && updated.signCount == 0x01020304)
     await #expect(throws: WebAuthnError.invalidChallenge) {
@@ -233,7 +233,7 @@ private final class TestClock: @unchecked Sendable {
     let device = Device()
     let record = try await web.enroll(device)
     let challenge = try await web.beginAuthentication(session: session).challenge
-    let response = try device.assertion(challenge)
+    let response = try AuthenticationResponse(json: device.assertion(challenge))
     let successes = await withTaskGroup(of: Bool.self) { group in
         for _ in 0..<8 {
             group.addTask {
@@ -261,5 +261,72 @@ private final class TestClock: @unchecked Sendable {
     await #expect(throws: WebAuthnError.invalidRequest) {
         try await web.beginAuthentication(session: session, userHandle: handle)
     }
-    #expect(throws: WebAuthnError.invalidRequest) { try WebAuthn.credentialID(in: Data(count: 131073)) }
+    #expect(throws: WebAuthnError.invalidRequest) { try AuthenticationResponse(json: Data(count: 131073)) }
+}
+
+@Test func slicedAuthenticatorData() throws {
+    let hash = Data(SHA256.hash(data: Data(host.utf8)))
+    let data = header(host, flags: 0x85, counter: 0x12345678) + Data([0xa1, 0x61, 0x78, 0xf5])
+    let storage = Data(repeating: 0xff, count: 17) + data + Data([0xff])
+    let slice = storage.dropFirst(17).dropLast()
+    #expect(slice.startIndex != 0)
+    #expect(try AuthenticatorData(slice.span, rpHash: hash).counter == 0x12345678)
+    for length in 0..<data.count {
+        #expect(throws: (any Error).self) { try AuthenticatorData(slice.prefix(length).span, rpHash: hash) }
+    }
+}
+
+@Test func parsedResponseIsOnlyALookupHint() async throws {
+    let web = try WebAuthn(origin: origin, name: "Mail")
+    let device = Device()
+    let record = try await web.enroll(device)
+    let challenge = try await web.beginAuthentication(session: session).challenge
+    var body = try Device().assertion(challenge)
+    let response = try AuthenticationResponse(json: body)
+    #expect(response.credentialID == record.id)
+    body = try device.assertion(challenge)
+    await #expect(throws: WebAuthnError.invalidSignature) {
+        try await web.finishAuthentication(session: session, response: response, credential: record)
+    }
+    await #expect(throws: WebAuthnError.invalidChallenge) {
+        try await web.finishAuthentication(session: session, response: body, credential: record)
+    }
+}
+
+@Test func malformedParsedResponse() throws {
+    let valid = try Device().assertion("challenge")
+    var fields = try #require(JSONSerialization.jsonObject(with: valid) as? [String: Any])
+    var nested = try #require(fields["response"] as? [String: String])
+    for key in ["authenticatorData", "clientDataJSON", "signature"] {
+        var bad = nested
+        bad[key] = "!"
+        fields["response"] = bad
+        let body = try json(fields)
+        #expect(throws: WebAuthnError.invalidRequest) { try AuthenticationResponse(json: body) }
+    }
+    nested["signature"] = Data(count: 73).urlString
+    fields["response"] = nested
+    let body = try json(fields)
+    #expect(throws: WebAuthnError.invalidRequest) { try AuthenticationResponse(json: body) }
+}
+
+@Test func registrationSpanBounds() throws {
+    let hash = Data(SHA256.hash(data: Data(host.utf8)))
+    var bytes = Array(header(host, flags: 0x45, counter: 0))
+    bytes += Array(repeating: 0, count: 16)
+    bytes += [0xff, 0xff]
+    for length in 37..<55 {
+        #expect(throws: WebAuthnError.invalidAuthenticator) {
+            try AuthenticatorData(bytes.span.extracting(0..<length), rpHash: hash, registering: id)
+        }
+    }
+    #expect(throws: WebAuthnError.wrongCredential) {
+        try AuthenticatorData(bytes.span, rpHash: hash, registering: id)
+    }
+    bytes[53] = 0
+    bytes[54] = UInt8(id.count)
+    bytes += id
+    #expect(throws: MinimalCBORError.truncated) {
+        try AuthenticatorData(bytes.span, rpHash: hash, registering: id)
+    }
 }

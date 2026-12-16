@@ -1,3 +1,5 @@
+import Foundation
+
 // WebAuthn JSON structures adapted from Femtoblogger passkey.swift.
 public struct RegistrationOptions: Encodable, Sendable {
     public let challenge: String
@@ -57,14 +59,40 @@ struct AuthenticatorAttestationResponse: Decodable, Sendable {
     let attestationObject: String
 }
 
-struct AuthenticationResponse: Decodable, Sendable {
+/// Parsed, unverified browser assertion. Only the lookup hint is public.
+/// Keep this value through the storage lookup and pass it to finishAuthentication.
+public struct AuthenticationResponse: Sendable {
+    public let credentialID: Data
+    let clientDataJSON: Data
+    let authenticatorData: Data
+    let signature: Data
+    let userHandle: String?
+
+    public init(json: Data) throws {
+        guard json.count <= 131072,
+              let input = try? JSONDecoder().decode(AssertionJSON.self, from: json),
+              input.type == "public-key", input.id == input.rawId,
+              let id = Data(base64URLEncoded: input.rawId), (1...1023).contains(id.count),
+              let client = Data(base64URLEncoded: input.response.clientDataJSON),
+              let data = Data(base64URLEncoded: input.response.authenticatorData),
+              let signature = Data(base64URLEncoded: input.response.signature), signature.count <= 72
+        else { throw WebAuthnError.invalidRequest }
+        self.credentialID = id
+        self.clientDataJSON = client
+        self.authenticatorData = data
+        self.signature = signature
+        self.userHandle = input.response.userHandle
+    }
+}
+
+private struct AssertionJSON: Decodable {
     let id: String
     let rawId: String
     let type: String
     let response: AuthenticatorAssertionResponse
 }
 
-struct AuthenticatorAssertionResponse: Decodable, Sendable {
+private struct AuthenticatorAssertionResponse: Decodable {
     let authenticatorData: String
     let clientDataJSON: String
     let signature: String

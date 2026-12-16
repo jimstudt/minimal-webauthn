@@ -134,7 +134,7 @@ public actor WebAuthn {
         guard case .register(let handle, let excluded) = try consume(client, type: "webauthn.create", session: session)
         else { throw WebAuthnError.invalidChallenge }
         guard !excluded.contains(id) else { throw WebAuthnError.wrongCredential }
-        let auth = try AuthenticatorData.registration(object, id: id, rpHash: rpHash)
+        let auth = try AuthenticatorData.registration(object.span, id: id, rpHash: rpHash)
         guard let key = auth.publicKey else { throw WebAuthnError.invalidPublicKey }
         return Credential(rpID: rpID, id: id, userHandle: handle, publicKeyX963: key,
                           backupEligible: auth.backupEligible, backedUp: auth.backedUp, signCount: auth.counter)
@@ -153,37 +153,29 @@ public actor WebAuthn {
                                      allowCredentials: allowed, userVerification: "required")
     }
 
-    /// Untrusted lookup hint only. Always complete verification before issuing a session.
+    /// Prefer parsing once with AuthenticationResponse(json:) when looking up the record.
+    @available(*, deprecated, message: "Use AuthenticationResponse(json:).credentialID and pass the parsed response to finishAuthentication.")
     public static func credentialID(in response: Data) throws -> Data {
-        try assertion(response).1
+        try AuthenticationResponse(json: response).credentialID
     }
 
-    private static func assertion(_ response: Data) throws -> (AuthenticatorAssertionResponse, Data) {
-        guard response.count <= 131072,
-              let input = try? JSONDecoder().decode(AuthenticationResponse.self, from: response),
-              input.type == "public-key", input.id == input.rawId,
-              let id = Data(base64URLEncoded: input.rawId), (1...1023).contains(id.count)
-        else { throw WebAuthnError.invalidRequest }
-        return (input.response, id)
+    /// Convenience for callers that already have the trusted credential.
+    public func finishAuthentication(session: Data, response: Data, credential: Credential) throws -> Credential {
+        try finishAuthentication(session: session, response: AuthenticationResponse(json: response), credential: credential)
     }
 
     /// Pass a trusted stored record. Atomically persist the returned record
     /// against the same version before creating the user's session.
-    public func finishAuthentication(session: Data, response: Data, credential: Credential) throws -> Credential {
-        let (input, id) = try Self.assertion(response)
-        guard let client = Data(base64URLEncoded: input.clientDataJSON),
-              let data = Data(base64URLEncoded: input.authenticatorData),
-              let signature = Data(base64URLEncoded: input.signature), signature.count <= 72
-        else { throw WebAuthnError.invalidRequest }
-        guard case .login(let handle, let allowed) = try consume(client, type: "webauthn.get", session: session)
+    public func finishAuthentication(session: Data, response: AuthenticationResponse, credential: Credential) throws -> Credential {
+        guard case .login(let handle, let allowed) = try consume(response.clientDataJSON, type: "webauthn.get", session: session)
         else { throw WebAuthnError.invalidChallenge }
-        guard credential.rpID == rpID, credential.id == id,
-              handle == nil || (handle == credential.userHandle && allowed.contains(id)),
-              input.userHandle == nil ? handle != nil : input.userHandle == credential.userHandle.base64URLEncodedString()
+        guard credential.rpID == rpID, credential.id == response.credentialID,
+              handle == nil || (handle == credential.userHandle && allowed.contains(response.credentialID)),
+              response.userHandle == nil ? handle != nil : response.userHandle == credential.userHandle.base64URLEncodedString()
         else { throw WebAuthnError.wrongCredential }
-        let auth = try AuthenticatorData(data, rpHash: rpHash)
-        try AuthenticatorData.verifyES256(publicKey: credential.publicKeyX963, authenticatorData: data,
-                                         clientDataJSON: client, signature: signature)
+        let auth = try AuthenticatorData(response.authenticatorData.span, rpHash: rpHash)
+        try AuthenticatorData.verifyES256(publicKey: credential.publicKeyX963, authenticatorData: response.authenticatorData,
+                                         clientDataJSON: response.clientDataJSON, signature: response.signature)
         var updated = credential
         try updated.update(auth)
         return updated

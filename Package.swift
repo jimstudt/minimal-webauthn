@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "minimal-webauthn",
-    platforms: [.macOS(.v13)],
+    platforms: [.macOS(.v26)],
     products: [.library(name: "MinimalWebAuthn", targets: ["MinimalWebAuthn"])],
     dependencies: [
         .package(url: "https://github.com/apple/swift-crypto.git", "3.15.1"..<"6.0.0")
