@@ -11,7 +11,8 @@ let package = Package(
     platforms: [.macOS(.v26)],
     products: [.library(name: "MinimalWebAuthn", targets: ["MinimalWebAuthn"])],
     dependencies: [
-        .package(url: "https://github.com/apple/swift-crypto.git", "3.15.1"..<"6.0.0")
+        .package(url: "https://github.com/apple/swift-crypto.git", "3.15.1"..<"6.0.0"),
+        .package(url: "https://github.com/swiftlang/swift-docc-plugin", from: "1.5.0")
     ],
     targets: [
         .target(name: "MinimalWebAuthn", dependencies: crypto),

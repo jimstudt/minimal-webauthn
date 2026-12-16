@@ -1,26 +1,58 @@
 import Crypto
 import Foundation
 
+/// A configuration, challenge or verification failure.
+///
+/// Return a generic failure to the browser. If a finish call fails, start
+/// again with fresh options. A failed verification can consume the challenge.
 public enum WebAuthnError: Error, Equatable, Sendable {
-    case invalidConfiguration, invalidRequest, capacityReached, invalidChallenge
-    case invalidClientData, wrongRelyingParty, wrongCredential, userNotVerified
-    case invalidAttestation, invalidAuthenticator, invalidPublicKey, invalidSignature, counterRegression
+    /// The origin, site name or challenge capacity is invalid.
+    case invalidConfiguration
+    /// The request is malformed, exceeds a limit or has inconsistent arguments.
+    case invalidRequest
+    /// All pending challenge slots are occupied. Retry after a challenge expires or completes.
+    case capacityReached
+    /// The challenge is unknown, expired, consumed or bound to a different session or operation.
+    case invalidChallenge
+    /// The browser's client data is malformed or fails the operation or origin checks.
+    case invalidClientData
+    /// The authenticator's relying party hash differs from the configured hostname's hash.
+    case wrongRelyingParty
+    /// The credential, account handle or allowed credential list does not match the request.
+    case wrongCredential
+    /// The authenticator did not confirm both user presence and user verification.
+    case userNotVerified
+    /// The registration response lacks the expected `none` attestation structure.
+    case invalidAttestation
+    /// Authenticator data is incomplete or contains inconsistent flags or fields.
+    case invalidAuthenticator
+    /// The credential's public key is unsupported or malformed.
+    case invalidPublicKey
+    /// The assertion signature is invalid for the stored key and signed message.
+    case invalidSignature
+    /// The signature counter failed to advance when at least one count was nonzero.
+    case counterRegression
 }
 
-/// Store this on the server. The authenticator retains the private key.
+/// A passkey record to persist with a user account.
+///
+/// Store the entire record after registration. Enforce uniqueness of the pair
+/// (``rpID``, ``id``) across all accounts. After sign-in, replace the stored
+/// record with the updated value returned by ``WebAuthn``.
 public struct Credential: Codable, Equatable, Sendable {
+    /// The relying party hostname that scoped this credential at registration.
     public let rpID: String
+    /// The opaque binary credential identifier assigned by the authenticator.
     public let id: Data
+    /// The stable, opaque account identifier supplied by your server at registration.
     public let userHandle: Data
+    /// The public key and algorithm used to verify assertions.
     public let publicKey: CredentialPublicKey
-
-    /// X9.63 is specific to P-256.
-    public var publicKeyX963: Data? {
-        publicKey.algorithm == .es256 ? publicKey.representation : nil
-    }
-
+    /// Whether the authenticator reported this credential as eligible for backup at registration.
     public let backupEligible: Bool
+    /// Whether the authenticator reported a backup on the most recent successful operation.
     public private(set) var backedUp: Bool
+    /// The last accepted signature counter. Authenticators without a counter can report zero.
     public private(set) var signCount: UInt32
 
     fileprivate mutating func update(_ auth: AuthenticatorData) throws {
@@ -33,28 +65,32 @@ public struct Credential: Codable, Equatable, Sendable {
     }
 }
 
-extension Credential {
-    private enum LegacyKey: CodingKey { case publicKeyX963 }
-
-    public init(from decoder: Decoder) throws {
-        let fields = try decoder.container(keyedBy: CodingKeys.self)
-        rpID = try fields.decode(String.self, forKey: .rpID)
-        id = try fields.decode(Data.self, forKey: .id)
-        userHandle = try fields.decode(Data.self, forKey: .userHandle)
-        backupEligible = try fields.decode(Bool.self, forKey: .backupEligible)
-        backedUp = try fields.decode(Bool.self, forKey: .backedUp)
-        signCount = try fields.decode(UInt32.self, forKey: .signCount)
-        if fields.contains(.publicKey) {
-            publicKey = try fields.decode(CredentialPublicKey.self, forKey: .publicKey)
-        } else {
-            let legacy = try decoder.container(keyedBy: LegacyKey.self)
-            publicKey = try CredentialPublicKey(es256: legacy.decode(Data.self, forKey: .publicKeyX963))
-        }
-    }
-}
-
-/// Use one instance per configured origin. Bind both calls to a server-controlled
-/// session identifier, including an anonymous session for passwordless login.
+/// Issues challenges and verifies passkey responses for one public origin.
+///
+/// Share this actor across requests. Each begin call creates a single-use
+/// challenge that expires after five minutes. Send its finish request to
+/// the same actor, bound to the same server-issued browser session.
+///
+/// See <doc:TrailLog> for registration and sign-in routes in Hummingbird.
+///
+/// ## Topics
+///
+/// ### Configuration
+///
+/// - ``init(origin:name:capacity:)``
+/// - ``rpID``
+/// - ``purgeExpired()``
+///
+/// ### Adding a passkey
+///
+/// - ``beginRegistration(session:userHandle:username:displayName:excluding:)``
+/// - ``finishRegistration(session:response:)``
+///
+/// ### Signing in
+///
+/// - ``beginAuthentication(session:userHandle:allowing:)``
+/// - ``finishAuthentication(session:response:credential:)-(_,AuthenticationResponse,_)``
+/// - ``finishAuthentication(session:response:credential:)-(_,Data,_)``
 public actor WebAuthn {
     private enum Purpose {
         case register(Data, Set<Data>)
@@ -70,14 +106,22 @@ public actor WebAuthn {
     private var pending: [String: Pending] = [:]
     private let origin: String
     private let rp: RelyingParty
+    /// The exact hostname of the configured origin, without its scheme or port.
     public nonisolated let rpID: String
     private let rpHash: Data
     private let capacity: Int
     private let now: @Sendable () -> ContinuousClock.Instant
     private static let timeoutMS = 300_000
 
-    /// The RP ID is the exact hostname. Supply a canonical HTTPS origin without a
-    /// path or trailing slash. Plain HTTP is accepted only for localhost.
+    /// Creates a relying party for a trusted, canonical origin.
+    ///
+    /// - Parameters:
+    ///   - origin: The public HTTPS origin, for example `https://journal.example.org`.
+    ///     Include nondefault ports and omit paths and trailing slashes.
+    ///     HTTP is allowed only for localhost. Use configuration you control.
+    ///   - name: The site name the authenticator displays to the user.
+    ///   - capacity: The maximum number of pending registrations and sign-ins combined.
+    /// - Throws: ``WebAuthnError/invalidConfiguration`` for invalid settings.
     public init(origin: String, name: String, capacity: Int = 1024) throws {
         try self.init(origin: origin, name: name, capacity: capacity, now: { .now })
     }
@@ -99,7 +143,10 @@ public actor WebAuthn {
         self.now = now
     }
 
-    /// Expired entries are also reclaimed on every new challenge.
+    /// Removes expired challenges from memory.
+    ///
+    /// Each begin call also performs this cleanup. Call this method during
+    /// idle periods if you want to release expired entries sooner.
     public func purgeExpired() {
         let instant = now()
         pending = pending.filter { $0.value.expiry > instant }
@@ -131,7 +178,19 @@ public actor WebAuthn {
         return ids.map { .init(type: "public-key", id: $0.base64URLEncodedString(), transports: nil) }
     }
 
-    /// The handle must be opaque and stable. Obtain it from the authenticated account.
+    /// Creates browser options for adding a discoverable passkey to an account.
+    ///
+    /// Require recent authentication and obtain all account details from the server.
+    ///
+    /// - Parameters:
+    ///   - session: A nonempty, unpredictable identifier for the authenticated browser session.
+    ///   - userHandle: The account's unique, permanent opaque identifier, 1–64 bytes.
+    ///   - username: A nonempty name the user recognizes, such as their email address.
+    ///   - displayName: The nonempty account name to display in the passkey picker.
+    ///   - ids: Up to 128 existing credential IDs for this account to exclude.
+    /// - Returns: Options to encode as JSON for `navigator.credentials.create()`.
+    /// - Throws: ``WebAuthnError/invalidRequest`` for invalid input or
+    ///   ``WebAuthnError/capacityReached`` when the pending challenge store is full.
     public func beginRegistration(session: Data, userHandle: Data, username: String, displayName: String,
                                   excluding ids: [Data] = []) throws -> RegistrationOptions {
         guard (1...64).contains(userHandle.count), !username.isEmpty, !displayName.isEmpty else {
@@ -150,7 +209,16 @@ public actor WebAuthn {
             excludeCredentials: excluded)
     }
 
-    /// Insert the result with a unique constraint on (RP ID, credential ID) across all accounts.
+    /// Verifies the browser's registration response and creates a credential record.
+    ///
+    /// Recheck the signed-in account and compare its handle with ``Credential/userHandle``.
+    /// Insert the record under a unique constraint on the relying party and credential ID.
+    ///
+    /// - Parameters:
+    ///   - session: The authenticated session ID used to begin registration.
+    ///   - response: The browser credential's JSON representation, at most 128 KiB.
+    /// - Returns: A credential ready for storage.
+    /// - Throws: A decoding or verification error if the registration fails.
     public func finishRegistration(session: Data, response: Data) throws -> Credential {
         guard response.count <= 131072,
               let input = try? JSONDecoder().decode(RegistrationResponse.self, from: response),
@@ -168,8 +236,18 @@ public actor WebAuthn {
                           backupEligible: auth.backupEligible, backedUp: auth.backedUp, signCount: auth.counter)
     }
 
-    /// Omit both account parameters for discoverable login. For username-first
-    /// login supply both the account handle and its allowed credential IDs.
+    /// Creates browser options for signing in with a passkey.
+    ///
+    /// Omit both account arguments to let the browser choose an account.
+    /// For username-first sign-in, supply the account handle and its credential IDs together.
+    ///
+    /// - Parameters:
+    ///   - session: A nonempty, unpredictable ID for the anonymous browser session.
+    ///   - userHandle: The expected account's opaque handle, 1–64 bytes, if known.
+    ///   - ids: Up to 128 allowed credential IDs. Supply a nonempty list with a handle.
+    /// - Returns: Options to encode as JSON for `navigator.credentials.get()`.
+    /// - Throws: ``WebAuthnError/invalidRequest`` for invalid input or
+    ///   ``WebAuthnError/capacityReached`` when the pending challenge store is full.
     public func beginAuthentication(session: Data, userHandle: Data? = nil,
                                     allowing ids: [Data] = []) throws -> AuthenticationOptions {
         guard (userHandle == nil) == ids.isEmpty, userHandle.map({ (1...64).contains($0.count) }) ?? true else {
@@ -181,19 +259,33 @@ public actor WebAuthn {
                                      allowCredentials: allowed, userVerification: "required")
     }
 
-    /// Prefer parsing once with AuthenticationResponse(json:) when looking up the record.
-    @available(*, deprecated, message: "Use AuthenticationResponse(json:).credentialID and pass the parsed response to finishAuthentication.")
-    public static func credentialID(in response: Data) throws -> Data {
-        try AuthenticationResponse(json: response).credentialID
-    }
-
-    /// Convenience for callers that already have the trusted credential.
+    /// Parses and verifies an assertion when you already have the stored credential.
+    ///
+    /// If you need the credential ID for a database lookup, parse the body once
+    /// using ``AuthenticationResponse/init(json:)`` and pass that value instead.
+    ///
+    /// - Parameters:
+    ///   - session: The anonymous session ID used to begin sign-in.
+    ///   - response: The browser assertion's JSON representation, at most 128 KiB.
+    ///   - credential: The active credential loaded from trusted server storage.
+    /// - Returns: The updated credential to persist before granting access.
+    /// - Throws: A decoding or verification error if the sign-in fails.
     public func finishAuthentication(session: Data, response: Data, credential: Credential) throws -> Credential {
         try finishAuthentication(session: session, response: AuthenticationResponse(json: response), credential: credential)
     }
 
-    /// Pass a trusted stored record. Atomically persist the returned record
-    /// against the same version before creating the user's session.
+    /// Verifies a parsed assertion against the credential retrieved from storage.
+    ///
+    /// Use ``AuthenticationResponse/credentialID`` and ``rpID`` to look up the record.
+    /// Check the account and credential are still active and unchanged when you
+    /// save the result. Commit the update and issue a fresh session atomically.
+    ///
+    /// - Parameters:
+    ///   - session: The anonymous session ID used to begin sign-in.
+    ///   - response: The same parsed assertion used for the credential lookup.
+    ///   - credential: The active credential loaded from trusted server storage.
+    /// - Returns: The credential with its latest signature counter and backup state.
+    /// - Throws: A decoding or verification error if the sign-in fails.
     public func finishAuthentication(session: Data, response: AuthenticationResponse, credential: Credential) throws -> Credential {
         guard case .login(let handle, let allowed) = try consume(response.clientDataJSON, type: "webauthn.get", session: session)
         else { throw WebAuthnError.invalidChallenge }

@@ -2,29 +2,27 @@ import Crypto
 import Foundation
 import _CryptoExtras
 
-/// The algorithm is selected during enrollment and remains bound to the stored key.
+/// A public key paired with the signature algorithm selected at registration.
+///
+/// Persist both fields as part of the ``Credential``. Verification always uses
+/// the stored algorithm.
 public struct CredentialPublicKey: Codable, Equatable, Sendable {
     /// COSE algorithm identifiers in registration preference order.
     public enum Algorithm: Int, Codable, CaseIterable, Sendable {
+        /// ECDSA over P-256 with SHA-256, the preferred algorithm (COSE −7).
         case es256 = -7
+        /// EdDSA using Ed25519 over the full signed message (COSE −8).
         case ed25519 = -8
+        /// RSA PKCS#1 v1.5 with SHA-256 and a 2048–8192-bit modulus (COSE −257).
         case rs256 = -257
     }
 
+    /// The COSE signature algorithm for this key.
     public let algorithm: Algorithm
     /// Uncompressed X9.63 for ES256, raw bytes for Ed25519, DER for RS256.
     public let representation: Data
 
     static let rsaByteCounts = 256...1024
-
-    init(es256: Data) throws {
-        guard es256.count == 65, es256.first == 4,
-              (try? P256.Signing.PublicKey(x963Representation: es256)) != nil else {
-            throw WebAuthnError.invalidPublicKey
-        }
-        algorithm = .es256
-        representation = es256
-    }
 
     init(cose: MinimalCBORValue, in payload: Span<UInt8>) throws {
         guard case .map(let key) = cose,
@@ -45,7 +43,10 @@ public struct CredentialPublicKey: Codable, Equatable, Sendable {
             point.append(4)
             payload.extracting(x).withUnsafeBufferPointer { point.append(contentsOf: $0) }
             payload.extracting(y).withUnsafeBufferPointer { point.append(contentsOf: $0) }
-            try self.init(es256: point)
+            guard (try? P256.Signing.PublicKey(x963Representation: point)) != nil else {
+                throw WebAuthnError.invalidPublicKey
+            }
+            self.init(algorithm: algorithm, representation: point)
         case .ed25519:
             guard key.count == 4, key[.unsigned(1)] == .unsigned(1),
                   key[.int(-1)] == .unsigned(6),

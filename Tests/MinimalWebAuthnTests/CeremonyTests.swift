@@ -115,7 +115,8 @@ private extension WebAuthn {
     #expect(options.challenge.count == 43)
     let registration = try device.registration(options.challenge)
     let record = try await web.finishRegistration(session: session, response: registration)
-    #expect(record.publicKeyX963 == device.key.publicKey.x963Representation)
+    #expect(record.publicKey.algorithm == .es256)
+    #expect(record.publicKey.representation == device.key.publicKey.x963Representation)
     #expect(record.id == id && record.userHandle == handle)
     #expect(record.backupEligible && !record.backedUp)
     await #expect(throws: WebAuthnError.invalidChallenge) {
@@ -365,7 +366,6 @@ private final class TestClock: @unchecked Sendable {
     #expect(restored == enrolled)
     #expect(restored.publicKey.algorithm == .ed25519)
     #expect(restored.publicKey.representation == key.publicKey.rawRepresentation)
-    #expect(restored.publicKeyX963 == nil)
     let challenge = try await web.beginAuthentication(session: session).challenge
     let body = try device.assertion(challenge) { try key.signature(for: $0) }
     let response = try AuthenticationResponse(json: body)
@@ -399,7 +399,6 @@ private final class TestClock: @unchecked Sendable {
     #expect(restored == enrolled)
     #expect(restored.publicKey.algorithm == .rs256)
     #expect(restored.publicKey.representation == key.publicKey.derRepresentation)
-    #expect(restored.publicKeyX963 == nil)
     let login = try await web.beginAuthentication(session: session, userHandle: handle, allowing: [id])
     let body = try device.assertion(login.challenge, user: nil) {
         try key.signature(for: $0, padding: .insecurePKCS1v1_5).rawRepresentation
@@ -442,22 +441,25 @@ private final class TestClock: @unchecked Sendable {
     }
 }
 
-@Test func legacyES256Record() async throws {
-    let web = try WebAuthn(origin: origin, name: "Mail")
-    let device = Device()
-    var legacy: [String: Any] = [
-        "rpID":host, "id":id.base64EncodedString(), "userHandle":handle.base64EncodedString(),
-        "publicKeyX963":device.key.publicKey.x963Representation.base64EncodedString(),
-        "backupEligible":true, "backedUp":false, "signCount":0
+@Test func credentialRequiresExplicitAlgorithmAndKey() throws {
+    let point = Device().key.publicKey.x963Representation.base64EncodedString()
+    var fields: [String: Any] = [
+        "rpID": host, "id": id.base64EncodedString(), "userHandle": handle.base64EncodedString(),
+        "backupEligible": true, "backedUp": false, "signCount": 0,
+        "publicKeyX963": point
     ]
-    let record = try JSONDecoder().decode(Credential.self, from: json(legacy))
-    #expect(record.publicKey.algorithm == .es256)
-    let login = try await web.beginAuthentication(session: session)
-    let assertion = try device.assertion(login.challenge)
-    let updated = try await web.finishAuthentication(session: session, response: assertion, credential: record)
-    #expect(updated.signCount == 1)
-    // An unsupported explicit algorithm must never trigger the legacy fallback.
-    legacy["publicKey"] = ["algorithm": -999, "representation": "AA=="] as [String: Any]
-    let encoded = try json(legacy)
-    #expect(throws: DecodingError.self) { try JSONDecoder().decode(Credential.self, from: encoded) }
+    let legacy = try json(fields)
+    #expect(throws: DecodingError.self) { try JSONDecoder().decode(Credential.self, from: legacy) }
+
+    fields.removeValue(forKey: "publicKeyX963")
+    let invalidKeys: [[String: Any]] = [
+        ["representation": point],
+        ["algorithm": -7],
+        ["algorithm": -999, "representation": point]
+    ]
+    for key in invalidKeys {
+        fields["publicKey"] = key
+        let encoded = try json(fields)
+        #expect(throws: DecodingError.self) { try JSONDecoder().decode(Credential.self, from: encoded) }
+    }
 }
