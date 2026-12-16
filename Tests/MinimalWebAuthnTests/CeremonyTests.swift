@@ -1,0 +1,265 @@
+import Crypto
+import Foundation
+import Testing
+@testable import MinimalWebAuthn
+
+private let session = Data(repeating: 42, count: 32)
+private let handle = Data(repeating: 19, count: 32)
+private let origin = "https://mail.example.org:8443"
+private let host = "mail.example.org"
+private let id = Data([0xff, 0xef, 0x40, 0x00])
+
+private extension Data {
+    var urlString: String {
+        base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+}
+
+private func json(_ object: [String: Any]) throws -> Data {
+    try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+}
+
+private func header(_ rp: String, flags: UInt8, counter: UInt32) -> Data {
+    var bytes = Data(SHA256.hash(data: Data(rp.utf8)))
+    bytes.append(flags)
+    withUnsafeBytes(of: counter.bigEndian) { bytes.append(contentsOf: $0) }
+    return bytes
+}
+
+private struct Device {
+    let key = P256.Signing.PrivateKey()
+
+    func registration(_ challenge: String, rp: String = host, flags: UInt8 = 0x4d,
+                      alg: UInt8 = 0x26, rawID: Data = id, badPoint: Bool = false,
+                      fmt: String = "none", extra: [UInt8] = []) throws -> Data {
+        let client = try json(["type":"webauthn.create", "challenge":challenge, "origin":origin])
+        var data = header(rp, flags: flags, counter: 0)
+        data += Data(repeating: 0, count: 16)
+        data += Data([0, UInt8(id.count)]) + id
+        let point = badPoint ? Data(repeating: 0, count: 64) : key.publicKey.rawRepresentation
+        data += Data([0xa5, 1, 2, 3, alg, 0x20, 1, 0x21, 0x58, 32])
+        data += point.prefix(32)
+        data += Data([0x22, 0x58, 32])
+        data += point.suffix(32)
+        data += Data(extra)
+        var object = Data([0xa3, 0x63]) + Data("fmt".utf8) + Data([0x64]) + Data(fmt.utf8)
+        object += Data([0x67]) + Data("attStmt".utf8) + Data([0xa0, 0x68]) + Data("authData".utf8)
+        object += Data([0x58, UInt8(data.count)]) + data
+        return try json(["type":"public-key", "id":rawID.urlString, "rawId":rawID.urlString,
+                         "response":["clientDataJSON":client.urlString, "attestationObject":object.urlString]])
+    }
+
+    func assertion(_ challenge: String, rp: String = host, flags: UInt8 = 0x1d,
+                   counter: UInt32 = 1, user: Data? = handle, site: String = origin,
+                   crossOrigin: Bool = false, type: String = "webauthn.get", extra: [UInt8] = []) throws -> Data {
+        let client = try json(["type":type, "challenge":challenge, "origin":site, "crossOrigin":crossOrigin])
+        let data = header(rp, flags: flags, counter: counter) + Data(extra)
+        let signed = data + Data(SHA256.hash(data: client))
+        let signature = try key.signature(for: signed).derRepresentation
+        var response = ["authenticatorData":data.urlString, "clientDataJSON":client.urlString, "signature":signature.urlString]
+        response["userHandle"] = user?.urlString
+        return try json(["type":"public-key", "id":id.urlString, "rawId":id.urlString, "response":response])
+    }
+}
+
+private extension WebAuthn {
+    func start(excluding: [Data] = []) throws -> RegistrationOptions {
+        try beginRegistration(session: session, userHandle: handle, username: "alice@example.org",
+                              displayName: "Alice", excluding: excluding)
+    }
+
+    func enroll(_ device: Device) throws -> Credential {
+        let options = try start()
+        return try finishRegistration(session: session, response: device.registration(options.challenge))
+    }
+}
+
+@Test func registrationAndDiscoverableLogin() async throws {
+    let web = try WebAuthn(origin: origin, name: "Mail")
+    let device = Device()
+    let options = try await web.start()
+    let encoded = try JSONEncoder().encode(options)
+    let fields = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    let algorithms = try #require(fields["pubKeyCredParams"] as? [[String: Any]])
+    #expect(algorithms.compactMap { $0["alg"] as? Int } == [-7])
+    #expect((fields["rp"] as? [String: String])?["id"] == host)
+    #expect((fields["user"] as? [String: String])?["id"] == handle.urlString)
+    #expect((fields["authenticatorSelection"] as? [String: String]) ==
+            ["residentKey":"required", "userVerification":"required"])
+    #expect(options.challenge.count == 43)
+    let registration = try device.registration(options.challenge)
+    let record = try await web.finishRegistration(session: session, response: registration)
+    #expect(record.publicKeyX963 == device.key.publicKey.x963Representation)
+    #expect(record.id == id && record.userHandle == handle)
+    #expect(record.backupEligible && !record.backedUp)
+    await #expect(throws: WebAuthnError.invalidChallenge) {
+        try await web.finishRegistration(session: session, response: registration)
+    }
+    let restored = try JSONDecoder().decode(Credential.self, from: JSONEncoder().encode(record))
+    #expect(restored == record)
+    let login = try await web.beginAuthentication(session: session)
+    let request = try JSONSerialization.jsonObject(with: JSONEncoder().encode(login)) as? [String: Any]
+    #expect(request?["userVerification"] as? String == "required")
+    #expect(request?["rpId"] as? String == host)
+    let response = try device.assertion(login.challenge, counter: 0x01020304)
+    #expect(try WebAuthn.credentialID(in: response) == id)
+    let updated = try await web.finishAuthentication(session: session, response: response, credential: restored)
+    #expect(updated.backedUp && updated.signCount == 0x01020304)
+    await #expect(throws: WebAuthnError.invalidChallenge) {
+        try await web.finishAuthentication(session: session, response: response, credential: restored)
+    }
+    for count: UInt32 in [0, 1, updated.signCount] {
+        let next = try await web.beginAuthentication(session: session)
+        let stale = try device.assertion(next.challenge, counter: count)
+        await #expect(throws: WebAuthnError.counterRegression) {
+            try await web.finishAuthentication(session: session, response: stale, credential: updated)
+        }
+    }
+}
+
+@Test func invalidRegistrations() async throws {
+    let web = try WebAuthn(origin: origin, name: "Mail")
+    let device = Device()
+    func reject(_ error: WebAuthnError, _ make: (String) throws -> Data) async throws {
+        let options = try await web.start()
+        let response = try make(options.challenge)
+        await #expect(throws: error) { try await web.finishRegistration(session: session, response: response) }
+    }
+    try await reject(.wrongRelyingParty) { try device.registration($0, rp: "example.org") }
+    try await reject(.userNotVerified) { try device.registration($0, flags: 0x41) }
+    try await reject(.userNotVerified) { try device.registration($0, flags: 0x44) }
+    try await reject(.invalidAuthenticator) { try device.registration($0, flags: 0x55) }
+    try await reject(.invalidAuthenticator) { try device.registration($0, flags: 0x05) }
+    try await reject(.invalidAuthenticator) { try device.registration($0, extra: [0]) }
+    try await reject(.wrongCredential) { try device.registration($0, rawID: Data([0])) }
+    try await reject(.invalidPublicKey) { try device.registration($0, alg: 0x27) }
+    try await reject(.invalidPublicKey) { try device.registration($0, badPoint: true) }
+    try await reject(.invalidAttestation) { try device.registration($0, fmt: "junk") }
+    let again = try await web.start(excluding: [id])
+    let response = try device.registration(again.challenge)
+    await #expect(throws: WebAuthnError.wrongCredential) {
+        try await web.finishRegistration(session: session, response: response)
+    }
+}
+
+@Test func invalidAssertions() async throws {
+    let web = try WebAuthn(origin: origin, name: "Mail")
+    let device = Device()
+    let record = try await web.enroll(device)
+    func reject(_ error: WebAuthnError, _ make: (String) throws -> Data) async throws {
+        let options = try await web.beginAuthentication(session: session)
+        let response = try make(options.challenge)
+        await #expect(throws: error) {
+            try await web.finishAuthentication(session: session, response: response, credential: record)
+        }
+    }
+    try await reject(.invalidSignature) { try Device().assertion($0) }
+    try await reject(.invalidClientData) { try device.assertion($0, site: "https://mail.example.org") }
+    try await reject(.invalidClientData) { try device.assertion($0, crossOrigin: true) }
+    try await reject(.invalidClientData) { try device.assertion($0, type: "webauthn.create") }
+    try await reject(.wrongRelyingParty) { try device.assertion($0, rp: "example.org") }
+    try await reject(.userNotVerified) { try device.assertion($0, flags: 9) }
+    try await reject(.userNotVerified) { try device.assertion($0, flags: 12) }
+    try await reject(.invalidAuthenticator) { try device.assertion($0, flags: 5) }
+    try await reject(.invalidAuthenticator) { try device.assertion($0, flags: 0x4d) }
+    try await reject(.invalidAuthenticator) { try device.assertion($0, extra: [0]) }
+    try await reject(.wrongCredential) { try device.assertion($0, user: nil) }
+    try await reject(.wrongCredential) { try device.assertion($0, user: Data([1])) }
+}
+
+@Test func usernameFirstAndExtensions() async throws {
+    let web = try WebAuthn(origin: origin, name: "Mail")
+    let device = Device()
+    let reg = try await web.start()
+    let ext: [UInt8] = [0xa1, 0x61, 0x78, 0xf5]
+    let record = try await web.finishRegistration(session: session, response: device.registration(reg.challenge, flags: 0xcd, extra: ext))
+    for (user, allowed) in [(handle, id), (Data([2]), id), (handle, Data([3]))] {
+        let login = try await web.beginAuthentication(session: session, userHandle: user, allowing: [allowed])
+        let response = try device.assertion(login.challenge, flags: 0x8d, counter: 0, user: nil, extra: ext)
+        if user == handle && allowed == id {
+            #expect(try await web.finishAuthentication(session: session, response: response, credential: record) == record)
+        } else {
+            await #expect(throws: WebAuthnError.wrongCredential) {
+                try await web.finishAuthentication(session: session, response: response, credential: record)
+            }
+        }
+    }
+}
+
+private final class TestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var instant = ContinuousClock.now
+    var now: ContinuousClock.Instant { lock.withLock { instant } }
+    func advance() { lock.withLock { instant = instant.advanced(by: .seconds(300)) } }
+}
+
+@Test func expiryAndCapacity() async throws {
+    let clock = TestClock()
+    let web = try WebAuthn(origin: origin, name: "Mail", capacity: 1, now: { clock.now })
+    let first = try await web.start()
+    await #expect(throws: WebAuthnError.capacityReached) { try await web.start() }
+    clock.advance()
+    let device = Device()
+    let response = try device.registration(first.challenge)
+    await #expect(throws: WebAuthnError.invalidChallenge) {
+        try await web.finishRegistration(session: session, response: response)
+    }
+    _ = try await web.beginAuthentication(session: session)
+    clock.advance()
+    let replacement = try await web.start()
+    #expect(first.challenge != replacement.challenge)
+}
+
+@Test func sessionAndPurposeBinding() async throws {
+    let web = try WebAuthn(origin: origin, name: "Mail")
+    let device = Device()
+    let options = try await web.start()
+    let response = try device.registration(options.challenge)
+    for binding in [Data([1]), session] {
+        await #expect(throws: WebAuthnError.invalidChallenge) {
+            try await web.finishRegistration(session: binding, response: response)
+        }
+    }
+    let login = try await web.beginAuthentication(session: session)
+    let wrongPurpose = try device.registration(login.challenge)
+    await #expect(throws: WebAuthnError.invalidChallenge) {
+        try await web.finishRegistration(session: session, response: wrongPurpose)
+    }
+}
+
+@Test func concurrentReplay() async throws {
+    let web = try WebAuthn(origin: origin, name: "Mail")
+    let device = Device()
+    let record = try await web.enroll(device)
+    let challenge = try await web.beginAuthentication(session: session).challenge
+    let response = try device.assertion(challenge)
+    let successes = await withTaskGroup(of: Bool.self) { group in
+        for _ in 0..<8 {
+            group.addTask {
+                (try? await web.finishAuthentication(session: session, response: response, credential: record)) != nil
+            }
+        }
+        var total = 0
+        for await success in group where success { total += 1 }
+        return total
+    }
+    #expect(successes == 1)
+}
+
+@Test func configurationAndLimits() async throws {
+    for invalid in ["http://mail.example.org", "https://host/path", "https://host:443",
+                    "https://user@host", "https://host#fragment", "https://host?x", "null"] {
+        #expect(throws: WebAuthnError.invalidConfiguration) { try WebAuthn(origin: invalid, name: "Mail") }
+    }
+    let web = try WebAuthn(origin: "http://localhost:4375", name: "Test")
+    #expect(web.rpID == "localhost")
+    await #expect(throws: WebAuthnError.invalidRequest) { try await web.beginAuthentication(session: Data()) }
+    await #expect(throws: WebAuthnError.invalidRequest) {
+        try await web.beginRegistration(session: session, userHandle: Data(count: 65), username: "a", displayName: "b")
+    }
+    await #expect(throws: WebAuthnError.invalidRequest) {
+        try await web.beginAuthentication(session: session, userHandle: handle)
+    }
+    #expect(throws: WebAuthnError.invalidRequest) { try WebAuthn.credentialID(in: Data(count: 131073)) }
+}
